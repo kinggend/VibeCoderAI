@@ -1,304 +1,133 @@
-
 name: Build APK
-
 on:
-  push:
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
-      - 'assets/**'
-  workflow_dispatch:
-
+push:
+paths-ignore:
+- '.md'
+- 'LICENSE'
+- 'assets/'
+workflow_dispatch:
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
+group: build-${{ github.ref }}
+cancel-in-progress: true
 jobs:
-  build:
-    name: Build VibeCoderAI
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+build:
+runs-on: ubuntu-latest
+timeout-minutes: 90
+env:
+# Secrets cannot be used in step if: directly; this flag is "true" only when all three exist.
+HAS_SIGNING: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+steps:
+- uses: actions/checkout@v4
+- name: Unpack source zip (flat or normal; newest .zip in repo root)
+run: |
+Z="$(ls -t ./.zip | head -1)"
+echo "Using $Z"
+mkdir -p proj
+if unzip -Z1 "$Z" | grep -q '/'; then
+unzip -q "$Z" -d proj
+# Normal zip: sources sit inside one top folder (e.g. VibeCoderAI/). Move them up to proj/.
+if [ ! -f proj/settings.gradle.kts ] && [ ! -f proj/settings.gradle ]; then
+top="$(find proj -maxdepth 2 -name 'settings.gradle*' -printf '%h\n' | head -1)"
+[ -n "$top" ] && [ "$top" != "proj" ] || { echo "No settings.gradle found in zip"; exit 1; }
+mv "$top" proj_root && rm -rf proj && mv proj_root proj
+fi
+else
+# Flat zip: every file sits in one folder and "@@" stands for "/" in its name.
+mkdir flat && unzip -q "$Z" -d flat
+find flat -maxdepth 1 -type f -printf '%f\n' | while IFS= read -r f; do
+t="proj/${f//@@//}"
+mkdir -p "$(dirname "$t")"
+mv "flat/$f" "$t"
+done
+fi
+ls proj
+- name: Fetch llama.cpp (pinned)
+run: git clone --depth 1 --branch b12020 https://github.com/ggml-org/llama.cpp proj/app/src/main/cpp/llama.cpp
+- uses: actions/setup-java@v4
+with:
+distribution: temurin
+java-version: 21
+- uses: gradle/actions/setup-gradle@v4
+with:
+gradle-version: 9.3.1
+- run: yes | sdkmanager --licenses > /dev/null || true
+- run: sdkmanager "platforms;android-36" "cmake;3.22.1" || true
+- name: Build WebView shell (embedded into the app)
+run: |
+cd proj
+gradle :webshell:assembleDebug --no-daemon --console=plain
+mkdir -p app/src/main/assets
+cp webshell/build/outputs/apk/debug/.apk app/src/main/assets/webshell.apk
+ls -la app/src/main/assets
+- run: cd proj && gradle :app:assembleDebug --no-daemon --console=plain
+- name: Show native + template contents
+if: always()
+run: unzip -l proj/app/build/outputs/apk/debug/app-debug.apk | grep -E "libllama-android|webshell" || true
+- name: Collect debug APK
+if: always()
+run: mkdir -p out/debug && cp proj/app/build/outputs/apk/debug/.apk out/debug/ || true
+- uses: actions/upload-artifact@v4
+if: always()
+with:
+name: VibeCoderAI-debug-apk
+path: out/debug/*.apk
 
-    env:
-      HAS_SIGNING: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+# Unit tests run after the APK is already uploaded, so a failing test never blocks the download.  
+  - name: Unit tests  
+    id: unit  
+    continue-on-error: true  
+    run: cd proj && gradle :app:testDebugUnitTest --no-daemon --console=plain  
+  - uses: actions/upload-artifact@v4  
+    if: steps.unit.outcome == 'failure'  
+    with:  
+      name: unit-test-reports  
+      path: proj/app/build/reports/tests/  
 
-    steps:
-      # 1. Checkout repository
-      - name: Checkout source
-        uses: actions/checkout@v4
+  # ---- Release APK: only when KEYSTORE_BASE64, STORE_PASSWORD and KEY_PASSWORD secrets exist ----  
+  # The keystore must contain the key alias "upload" (see signingConfigs in app/build.gradle.kts).  
+  - name: Build signed release APK  
+    if: env.HAS_SIGNING == 'true'  
+    env:  
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}  
+      STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}  
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}  
+    run: |  
+      echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"  
+      export KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks"  
+      cd proj  
+      gradle :app:assembleRelease --no-daemon --console=plain  
+      mkdir -p ../out/release && cp app/build/outputs/apk/release/*.apk ../out/release/  
+      rm -f "$RUNNER_TEMP/my-upload-key.jks"  
+  - uses: actions/upload-artifact@v4  
+    if: env.HAS_SIGNING == 'true'  
+    with:  
+      name: VibeCoderAI-release-apk  
+      path: out/release/*.apk  
 
-      # 2. Extract project ZIP
-      - name: Extract Android project
-        shell: bash
-        run: |
-          set -e
-
-          Z="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
-
-          if [ -z "$Z" ]; then
-            echo "ERROR: No source ZIP found in repository root."
-            exit 1
-          fi
-
-          echo "Using source: $Z"
-
-          mkdir -p proj
-          unzip -q "$Z" -d proj
-
-          if [ ! -f proj/settings.gradle.kts ] && [ ! -f proj/settings.gradle ]; then
-            TOP="$(find proj -mindepth 1 -maxdepth 3 -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
-
-            if [ -z "$TOP" ]; then
-              echo "ERROR: settings.gradle not found."
-              exit 1
-            fi
-
-            ROOT="$(dirname "$TOP")"
-            mv "$ROOT" proj_root
-            rm -rf proj
-            mv proj_root proj
-          fi
-
-          echo "Project extracted successfully."
-          ls -la proj
-
-      # 3. Fetch llama.cpp
-      - name: Fetch llama.cpp
-        run: |
-          git clone --depth 1 \
-            --branch b12020 \
-            https://github.com/ggml-org/llama.cpp \
-            proj/app/src/main/cpp/llama.cpp
-
-      # 4. Fetch Stable Diffusion
-      - name: Fetch stable-diffusion.cpp
-        run: |
-          D="proj/sdimage/src/main/cpp/stable-diffusion.cpp"
-
-          git clone https://github.com/leejet/stable-diffusion.cpp "$D"
-
-          git -C "$D" checkout \
-            5fdf590e4aa44598bdaeec3fbfa956aaed98b609
-
-          git -C "$D" submodule update --init --depth 1 ggml
-
-      # 5. Setup Java
-      - name: Setup Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      # 6. Setup Gradle
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.3.1'
-          cache-cleanup: on-success
-
-      # 7. Android SDK
-      - name: Setup Android SDK
-        run: |
-          yes | sdkmanager --licenses > /dev/null || true
-
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-36" \
-            "platforms;android-36.1" \
-            "build-tools;36.0.0" \
-            "cmake;3.22.1"
-
-      # 8. Validate project
-      - name: Validate Gradle project
-        run: |
-          cd proj
-          gradle projects --no-daemon --console=plain
-
-      # 9. Build WebView shell
-      - name: Build WebView shell
-        run: |
-          cd proj
-
-          gradle :webshell:assembleDebug \
-            --no-daemon \
-            --stacktrace \
-            --console=plain
-
-          mkdir -p app/src/main/assets
-
-          cp webshell/build/outputs/apk/debug/*.apk \
-            app/src/main/assets/webshell.apk
-
-          ls -lh app/src/main/assets/webshell.apk
-
-      # 10. Build main debug APK
-      - name: Build Debug APK
-        id: debug_build
-        run: |
-          cd proj
-
-          gradle :app:assembleDebug \
-            --no-daemon \
-            --stacktrace \
-            --info \
-            --console=plain
-
-      # 11. Show APK contents
-      - name: Inspect APK contents
-        if: success()
-        run: |
-          APK="proj/app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ -f "$APK" ]; then
-            unzip -l "$APK" | grep -E \
-              "libllama-android|libsd-android|webshell" || true
-          fi
-
-      # 12. Collect debug APK
-      - name: Collect Debug APK
-        if: always()
-        run: |
-          mkdir -p out/debug
-
-          if [ -f proj/app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp proj/app/build/outputs/apk/debug/*.apk out/debug/
-          fi
-
-      # 13. Upload debug APK
-      - name: Upload Debug APK
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: VibeCoderAI-debug-apk
-          path: out/debug/*.apk
-          if-no-files-found: warn
-          retention-days: 14
-
-      # 14. Unit tests
-      - name: Run Unit Tests
-        id: unit
-        continue-on-error: true
-        run: |
-          cd proj
-
-          gradle :app:testDebugUnitTest \
-            --no-daemon \
-            --stacktrace \
-            --console=plain
-
-      # 15. Upload test reports
-      - name: Upload Unit Test Reports
-        if: steps.unit.outcome == 'failure'
-        uses: actions/upload-artifact@v4
-        with:
-          name: unit-test-reports
-          path: proj/app/build/reports/tests/
-          if-no-files-found: warn
-
-      # 16. Build signed release APK
-      - name: Build Signed Release APK
-        if: env.HAS_SIGNING == 'true'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -e
-
-          echo "$KEYSTORE_BASE64" | base64 -d \
-            > "$RUNNER_TEMP/my-upload-key.jks"
-
-          export KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks"
-
-          cd proj
-
-          gradle :app:assembleRelease \
-            --no-daemon \
-            --stacktrace \
-            --console=plain
-
-          mkdir -p ../out/release
-
-          cp app/build/outputs/apk/release/*.apk ../out/release/
-
-          rm -f "$RUNNER_TEMP/my-upload-key.jks"
-
-      # 17. Upload release APK
-      - name: Upload Release APK
-        if: env.HAS_SIGNING == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: VibeCoderAI-release-apk
-          path: out/release/*.apk
-          if-no-files-found: warn
-          retention-days: 30
-
-      # 18. Fetch Vulkan headers
-      - name: Fetch Vulkan and SPIRV headers
-        id: vkheaders
-        continue-on-error: true
-        run: |
-          git clone --depth 1 \
-            https://github.com/KhronosGroup/Vulkan-Headers \
-            "$RUNNER_TEMP/Vulkan-Headers"
-
-          git clone --depth 1 \
-            https://github.com/KhronosGroup/SPIRV-Headers \
-            "$RUNNER_TEMP/SPIRV-Headers"
-
-          cmake \
-            -S "$RUNNER_TEMP/SPIRV-Headers" \
-            -B "$RUNNER_TEMP/spirv-build" \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/spirv-install" \
-            -DSPIRV_HEADERS_ENABLE_TESTS=OFF \
-            -DSPIRV_HEADERS_ENABLE_INSTALL=ON
-
-          cmake --install "$RUNNER_TEMP/spirv-build"
-
-      # 19. Optional Vulkan build
-      - name: Build Vulkan Debug APK
-        id: vulkan
-        if: steps.vkheaders.outcome == 'success'
-        continue-on-error: true
-        run: |
-          cd proj
-
-          gradle :app:assembleDebug \
-            -PvibeVulkan=true \
-            -PvibeVulkanHeaders="$RUNNER_TEMP/Vulkan-Headers" \
-            -PvibeSpirvHeadersDir="$RUNNER_TEMP/spirv-install/share/cmake/SPIRV-Headers" \
-            --no-daemon \
-            --stacktrace \
-            --console=plain
-
-          mkdir -p ../out/vulkan
-
-          for f in app/build/outputs/apk/debug/*.apk; do
-            cp "$f" "../out/vulkan/$(basename "${f%.apk}")-vulkan.apk"
-          done
-
-      # 20. Upload Vulkan APK
-      - name: Upload Vulkan APK
-        if: steps.vulkan.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: VibeCoderAI-vulkan-debug-apk
-          path: out/vulkan/*.apk
-          if-no-files-found: warn
-          retention-days: 14
-
-      # 21. Report build failure
-      - name: Build failure diagnostics
-        if: failure()
-        run: |
-          echo "=================================="
-          echo "VIBECODERAI BUILD FAILED"
-          echo "=================================="
-
-          echo "Check the failed Gradle step above."
-          echo "Look for Kotlin compiler errors starting with e:"
-
-          find proj/app/build -type f \
-            \( -name "*.log" -o -name "*.txt" \) \
-            -print 2>/dev/null | head -50 || true
-            
+  # ---- Optional GPU (Vulkan) variant: never breaks the main build ----  
+  - name: Vulkan + SPIRV headers (not shipped in the NDK)  
+    id: vkheaders  
+    continue-on-error: true  
+    run: |  
+      git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers "$RUNNER_TEMP/Vulkan-Headers"  
+      git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers "$RUNNER_TEMP/SPIRV-Headers"  
+      cmake -S "$RUNNER_TEMP/SPIRV-Headers" -B "$RUNNER_TEMP/spirv-build" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/spirv-install" -DSPIRV_HEADERS_ENABLE_TESTS=OFF -DSPIRV_HEADERS_ENABLE_INSTALL=ON  
+      cmake --install "$RUNNER_TEMP/spirv-build"  
+  - name: Build Vulkan (GPU) debug variant  
+    id: vulkan  
+    if: steps.vkheaders.outcome == 'success'  
+    continue-on-error: true  
+    run: |  
+      cd proj  
+      gradle :app:assembleDebug -PvibeVulkan=true \  
+        -PvibeVulkanHeaders="$RUNNER_TEMP/Vulkan-Headers" \  
+        -PvibeSpirvHeadersDir="$RUNNER_TEMP/spirv-install/share/cmake/SPIRV-Headers" \  
+        --no-daemon --console=plain  
+      mkdir -p ../out/vulkan  
+      for f in app/build/outputs/apk/debug/*.apk; do cp "$f" "../out/vulkan/$(basename "${f%.apk}")-vulkan.apk"; done  
+  - uses: actions/upload-artifact@v4  
+    if: steps.vulkan.outcome == 'success'  
+    continue-on-error: true  
+    with:  
+      name: VibeCoderAI-vulkan-debug-apk  
+      path: out/vulkan/*.apk
